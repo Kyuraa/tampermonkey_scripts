@@ -23,7 +23,9 @@
 // - The status panel is a full-width bar at the bottom of the screen that
 //   respects the phone's safe area (gesture bar / notch).
 // - The queue, including files that were mid-download, is saved, so if Android
-//   kills the tab in the background the queue resumes on the next Danbooru page.
+//   kills the tab in the background the queue is still there on the next page.
+// - Nothing downloads until you tap Start in the panel. Tap Pause to stop
+//   after the current file. The queue waits again once it is empty.
 
 (function() {
     'use strict';
@@ -45,6 +47,7 @@
     let activeDownloads = 0;
     let totalQueued = 0;
     let totalCompleted = 0;
+    let running = false;       // the queue only downloads after you tap Start
 
     // ========== STATUS UI ==========
 
@@ -55,6 +58,7 @@
             <span class="dbm-title">Downloads</span>
             <span class="dbm-counts">0/0</span>
             <span class="dbm-spacer"></span>
+            <button type="button" class="dbm-start">Start</button>
             <button type="button" class="dbm-btn dbm-minimize" aria-label="Minimize">−</button>
             <button type="button" class="dbm-btn dbm-close" aria-label="Close (only when idle)">×</button>
         </div>
@@ -115,6 +119,21 @@
             background: #4a4a6a;
             color: #fff;
         }
+        #dbm-download-status .dbm-start {
+            background: #2f7d32;
+            color: #fff;
+            border: none;
+            border-radius: 8px;
+            min-height: 36px;
+            padding: 0 16px;
+            font-size: 14px;
+            font-weight: bold;
+            font-family: inherit;
+            touch-action: manipulation;
+        }
+        #dbm-download-status .dbm-start:active { background: #3c9a40; }
+        #dbm-download-status .dbm-start.dbm-running { background: #a65f00; }
+        #dbm-download-status .dbm-start[disabled] { opacity: 0.4; }
         #dbm-download-status.dbm-busy .dbm-close {
             opacity: 0.35;
         }
@@ -203,6 +222,7 @@
     const listEl = statusDiv.querySelector('.dbm-list');
     const countsEl = statusDiv.querySelector('.dbm-counts');
     const minimizeBtn = statusDiv.querySelector('.dbm-minimize');
+    const startBtn = statusDiv.querySelector('.dbm-start');
 
     // ========== LOCALSTORAGE PERSISTENCE ==========
 
@@ -325,9 +345,13 @@
     });
 
     statusDiv.querySelector('.dbm-close').addEventListener('click', () => {
-        if (activeDownloads === 0 && queue.length === 0) {
+        // Closing while paused also clears files that are waiting to start.
+        if (activeDownloads === 0) {
+            running = false;
+            queue.splice(0).forEach(task => resetPostButton(task.postId));
             statusDiv.style.display = 'none';
             listEl.innerHTML = '';
+            updateStartButton();
             totalQueued = 0;
             totalCompleted = 0;
             updateCounts();
@@ -337,7 +361,7 @@
 
     function updateCounts() {
         countsEl.textContent = `${totalCompleted}/${totalQueued}`;
-        statusDiv.classList.toggle('dbm-busy', activeDownloads > 0 || queue.length > 0);
+        statusDiv.classList.toggle('dbm-busy', activeDownloads > 0);
     }
 
     function showStatus() {
@@ -381,15 +405,29 @@
 
     // ========== DOWNLOAD QUEUE ==========
 
+    function updateStartButton() {
+        startBtn.textContent = running ? 'Pause' : (queue.length ? `Start (${queue.length})` : 'Start');
+        startBtn.classList.toggle('dbm-running', running);
+        startBtn.disabled = !running && queue.length === 0;
+    }
+
+    startBtn.addEventListener('click', () => {
+        running = !running && queue.length > 0;
+        processQueue();
+    });
+
     function processQueue() {
-        while (activeDownloads < MAX_CONCURRENT && queue.length > 0) {
+        while (running && activeDownloads < MAX_CONCURRENT && queue.length > 0) {
             const task = queue.shift();
             activeDownloads++;
             activeTaskMap[task.id] = task;
             saveState();
             downloadFile(task);
         }
+        // Once everything is done, wait for the next Start.
+        if (queue.length === 0 && activeDownloads === 0) running = false;
         updateCounts();
+        updateStartButton();
     }
 
     function queueDownload(url, type, filename, postId) {
@@ -487,6 +525,10 @@
         return p;
     }
 
+    function markButtonFailed(postId) {
+        resetPostButton(postId);
+    }
+
     function markButtonDownloaded(postId) {
         const article = document.querySelector(`article[data-id="${postId}"]`);
         if (!article) return;
@@ -504,7 +546,10 @@
 
         const task = activeTaskMap[id];
         if (task) {
-            if (success && task.postId) markButtonDownloaded(task.postId);
+            if (task.postId) {
+                if (success) markButtonDownloaded(task.postId);
+                else markButtonFailed(task.postId);
+            }
             delete activeTaskMap[id];
         }
 
@@ -514,6 +559,23 @@
     }
 
     // ========== DANBOORU TAP HANDLERS ==========
+
+    // A queued post keeps showing "In queue" so it isn't added twice.
+    function markButtonQueued(btn) {
+        btn.textContent = '✓ In queue';
+        btn.className = 'dbm-download-btn dbm-queued';
+        btn.dataset.queued = 'true';
+        btn.dataset.busy = '';
+    }
+
+    function resetPostButton(postId) {
+        const btn = document.querySelector(`article[data-id="${postId}"] .dbm-download-btn`);
+        if (!btn || btn.dataset.done) return;
+        btn.textContent = 'Download';
+        btn.className = 'dbm-download-btn';
+        btn.dataset.queued = '';
+        btn.dataset.busy = '';
+    }
 
     function flash(btn, text, cls, ms) {
         btn.textContent = text;
@@ -544,7 +606,7 @@
                 e.preventDefault();
                 e.stopPropagation();
                 // Ignore double taps while fetching, and taps after it's done.
-                if (downloadBtn.dataset.busy || downloadBtn.dataset.done) return;
+                if (downloadBtn.dataset.busy || downloadBtn.dataset.done || downloadBtn.dataset.queued) return;
                 downloadBtn.dataset.busy = 'true';
 
                 downloadBtn.textContent = '⏳ Fetching…';
@@ -557,10 +619,14 @@
                 }
 
                 queueDownload(postData.url, getMediaType(postData.url), postData.filename, postId);
-                flash(downloadBtn, '✓ Queued', 'dbm-queued', 1000);
+                markButtonQueued(downloadBtn);
             });
 
             post.appendChild(downloadBtn);
+            if (queue.some(t => String(t.postId) === postId) ||
+                Object.values(activeTaskMap).some(t => String(t.postId) === postId)) {
+                markButtonQueued(downloadBtn);
+            }
         });
     }
 
